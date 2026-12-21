@@ -41,6 +41,12 @@ class TrackerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         store.BUF_FILE = os.path.join(self.tmp.name, 'buffer.txt')
         main._pulse_until = None
+        main._home_read = False
+        main._home_mcc = ''
+        main._home_mnc = ''
+        main._time_ready = False
+        main._time_base_epoch = None
+        main._time_base_ticks = None
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -115,9 +121,9 @@ class TrackerTests(unittest.TestCase):
         main.net.csqQueryPoll = lambda: 31
         main.battery.get_voltage = lambda: 3900
         main.battery.get_level = lambda: 80
-        main.seq.next_seq = lambda: 1
         pos = {'lat': 48.1, 'lon': 11.5, 'fix': 1, 'sats': 8, 'alt': 545.4, 'speed': 1.2}
-        with patch.object(main, 'now_ts', lambda: None):
+        with patch.object(main, 'now_ts', lambda: None), \
+             patch.object(main.seq, 'next_seq', lambda: 1):
             payload = main.build_payload('device', pos)
         self.assertEqual(payload['ro'], 1)
         self.assertEqual(payload['mc'], '310')
@@ -232,6 +238,58 @@ class TrackerTests(unittest.TestCase):
             clock[0] = 100 + main.PULSE_MS
             main.update_leds(False)
         self.assertIn(('yellow', led.OFF), calls)
+
+    def test_epoch_to_utc(self):
+        self.assertEqual(main._epoch_to_utc(0), (1970, 1, 1, 0, 0, 0))
+        self.assertEqual(main._epoch_to_utc(86400), (1970, 1, 2, 0, 0, 0))
+        self.assertEqual(main._epoch_to_utc(946684800), (2000, 1, 1, 0, 0, 0))
+
+    def test_sync_time_falls_back_to_nitz(self):
+        with patch.object(main.net, 'nitzTime', lambda: ('26/12/21 12:57:18 +32 0', 1735689600, 0), create=True), \
+             patch.object(main.utime, 'ticks_ms', lambda: 5000, create=True), \
+             patch.object(main.utime, 'ticks_diff', lambda a, b: a - b, create=True):
+            self.assertTrue(main.sync_time())
+            self.assertTrue(main._time_ready)
+            self.assertEqual(main.now_ts(), '20250101000000')
+
+    def test_gnss_merges_speed_from_rmc_without_exact_time_match(self):
+        clock = [0]
+        gga = nmea('GNGGA,123,4807.038,N,01131.000,E,1,08,1.0,545.4,M')
+        rmc = nmea('GNRMC,124,A,4807.038,N,01131.000,E,1.5,0.0,010120,,,A')
+        with patch.object(gnss, '_uart', object()), \
+             patch.object(gnss, '_read_line', side_effect=[gga, rmc] + [None] * 200), \
+             patch.object(gnss.utime, 'ticks_ms', lambda: clock[0], create=True), \
+             patch.object(gnss.utime, 'ticks_add', lambda a, b: a + b, create=True), \
+             patch.object(gnss.utime, 'ticks_diff', lambda a, b: a - b, create=True), \
+             patch.object(gnss.utime, 'sleep_ms', lambda n: clock.__setitem__(0, clock[0] + n), create=True):
+            result = gnss.get_position(120000)
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result['speed'], 1.5)
+
+    def test_seq_persists_periodically(self):
+        seqmod = main.seq
+        seqmod.SEQ_FILE = os.path.join(self.tmp.name, 'seq.txt')
+        seqmod._seq = None
+        try:
+            os.remove(seqmod.SEQ_FILE)
+        except OSError:
+            pass
+        every = seqmod._SEQ_PERSIST_EVERY
+        vals = [seqmod.next_seq() for _ in range(every + 2)]
+        self.assertEqual(vals, list(range(1, every + 3)))
+        with open(seqmod.SEQ_FILE) as f:
+            persisted = int(f.read().strip())
+        self.assertEqual(persisted, every)
+
+    def test_sleep_between_cycles_chunks_to_feed_watchdog(self):
+        sleeps = []
+        feeds = []
+        with patch.object(main.config, 'LEDS_ENABLED', False), \
+             patch.object(main.utime, 'sleep_ms', lambda ms: sleeps.append(ms), create=True), \
+             patch.object(main, '_feed_wdt', lambda: feeds.append(True)):
+            main.sleep_between_cycles(150000)
+        self.assertEqual(sleeps, [60000, 60000, 30000])
+        self.assertEqual(feeds, [True, True, True])
 
     def test_sleep_turns_all_leds_off_and_waits_once(self):
         calls = []

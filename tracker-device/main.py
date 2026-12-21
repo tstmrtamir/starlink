@@ -30,11 +30,16 @@ import math
 from misc import Power
 
 _time_ready = False
+_time_base_epoch = None   # Unix epoch at _time_base_ticks (NITZ fallback)
+_time_base_ticks = None
 _last_network_attempt = None
 _last_led_status = None
 _wdt = None
 _pulse_until = None
 PULSE_MS = 300   # one-shot "alive" LED pulse duration (ms)
+_home_mcc = ''   # cached home PLMN (from IMSI)
+_home_mnc = ''
+_home_read = False
 
 
 def leds_visible():
@@ -116,9 +121,11 @@ def pulse_alive():
 def sleep_with_leds(milliseconds):
     if not leds_visible():
         utime.sleep_ms(milliseconds)
+        _feed_wdt()
         return
     while milliseconds > 0:
         update_leds()
+        _feed_wdt()
         step = min(100, milliseconds)
         utime.sleep_ms(step)
         milliseconds -= step
@@ -129,7 +136,13 @@ def sleep_between_cycles(milliseconds):
     if config.LEDS_ENABLED:
         for color in ('red', 'yellow', 'blue'):
             led.set(color, led.OFF)
-    utime.sleep_ms(milliseconds)
+    # Chunk the sleep so the watchdog stays fed during long idle periods
+    # (the stationary interval is 600 s, far longer than the 120 s watchdog).
+    while milliseconds > 0:
+        step = min(60000, milliseconds)
+        utime.sleep_ms(step)
+        _feed_wdt()
+        milliseconds -= step
 
 
 def get_device_id():
@@ -148,8 +161,30 @@ def get_imei():
         return ""
 
 
+def _epoch_to_utc(epoch):
+    """Convert Unix epoch seconds to (year, month, day, hour, minute, second) UTC.
+
+    Pure function (Howard Hinnant's civil_from_days), so it also runs on the
+    host for tests. Only valid for non-negative epochs (i.e. after 1970).
+    """
+    days = epoch // 86400
+    secs = epoch % 86400
+    z = days + 719468
+    era = (z if z >= 0 else z - 146096) // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    d = doy - (153 * mp + 2) // 5 + 1
+    m = mp + 3 if mp < 10 else mp - 9
+    y += 1 if m <= 2 else 0
+    return (y, m, d, secs // 3600, (secs % 3600) // 60, secs % 60)
+
+
 def sync_time():
-    global _time_ready
+    global _time_ready, _time_base_epoch, _time_base_ticks
+    # 1) NTP (primary): sets the RTC, after which utime.localtime() returns UTC.
     try:
         import ntptime
         result = ntptime.settime()
@@ -158,18 +193,35 @@ def sync_time():
         result = utime.setTimeZone(0)
         if result not in (None, 0):
             raise ValueError('UTC timezone setting failed: %s' % result)
+        _time_base_epoch = None
         _time_ready = True
         return True
     except Exception as e:
         print("[time] ntp sync failed:", e)
-        return False
+    # 2) NITZ fallback: derive UTC from the network-provided absolute epoch.
+    try:
+        nitz = net.nitzTime()
+        if nitz and len(nitz) >= 2 and isinstance(nitz[1], int) and nitz[1] > 1000000000:
+            _time_base_epoch = nitz[1]
+            _time_base_ticks = utime.ticks_ms()
+            _time_ready = True
+            print("[time] using NITZ time fallback")
+            return True
+    except Exception as e:
+        print("[time] nitz fallback failed:", e)
+    return False
 
 
 def now_ts():
     """Return compact UTC timestamp YYYYMMDDHHMMSS (e.g. 20261214103000)."""
     if not _time_ready:
         return None
-    t = utime.localtime()  # timezone set to UTC after NTP sync
+    if _time_base_epoch is not None:
+        # NITZ fallback: absolute epoch plus elapsed ticks.
+        epoch = _time_base_epoch + utime.ticks_diff(utime.ticks_ms(), _time_base_ticks) // 1000
+        t = _epoch_to_utc(epoch)
+    else:
+        t = utime.localtime()  # UTC (timezone 0 after NTP)
     return "%04d%02d%02d%02d%02d%02d" % (t[0], t[1], t[2], t[3], t[4], t[5])
 
 
@@ -212,6 +264,29 @@ def wait_network(timeout_s=60):
     return ready
 
 
+def _home_plmn():
+    """Return the cached home MCC/MNC from the IMSI ('' when unknown).
+
+    The IMSI (and therefore the home PLMN) never changes during a boot, so it is
+    read once and cached instead of issuing a modem query on every report.
+    """
+    global _home_mcc, _home_mnc, _home_read
+    if not _home_read:
+        try:
+            imsi = sim.getImsi()
+            if isinstance(imsi, str) and len(imsi) >= 5 and imsi[:5].isdigit():
+                _home_mcc = imsi[0:3]
+                # The IMSI does not record whether the MNC is 2 or 3 digits;
+                # assume 2 (the common case). Registration state is the
+                # authoritative roaming signal, so a wrong MNC length only
+                # affects the cross-check.
+                _home_mnc = imsi[3:5]
+                _home_read = True
+        except Exception:
+            pass
+    return _home_mcc, _home_mnc
+
+
 def get_network_info():
     """Return the current network identity and a roaming flag.
 
@@ -231,17 +306,7 @@ def get_network_info():
     plain strings. net.getCellInfo()/getMcc()/getMnc() return the same MCC/MNC as
     hex-BCD integers (0x428 == 1064, 0x88 == 136), so they are avoided here.
     """
-    home_mcc = home_mnc = ''
-    try:
-        imsi = sim.getImsi()
-        if isinstance(imsi, str) and len(imsi) >= 5 and imsi[:5].isdigit():
-            home_mcc = imsi[0:3]
-            # The IMSI does not record whether the MNC is 2 or 3 digits; assume 2
-            # (the common case). Registration state is the authoritative roaming
-            # signal, so a wrong MNC length only affects this cross-check.
-            home_mnc = imsi[3:5]
-    except Exception:
-        pass
+    home_mcc, home_mnc = _home_plmn()
 
     cur_mcc = cur_mnc = ''
     try:
@@ -507,28 +572,38 @@ def maintain_network():
 
 
 def flush_buffer():
-    """Send queued reports individually, oldest first, in bounded bursts."""
+    """Send queued reports oldest-first in a bounded burst.
+
+    Reads the backlog once and removes the successfully-sent prefix in a single
+    rewrite, so flushing N items is O(N) flash writes instead of O(N^2).
+    """
+    try:
+        batch = store.read_bulk(config.BULK_SIZE)
+    except Exception as e:
+        print("[flush] queue read failed:", e)
+        return
+    if not batch:
+        return
     sent = 0
-    while sent < config.BULK_SIZE and network_ok():
+    for item in batch:
         _feed_wdt()
+        if not network_ok():
+            break
         try:
-            batch = store.read_bulk(1)
-        except Exception as e:
-            print("[flush] queue read failed:", e)
-            return
-        if not batch:
-            return
-        try:
-            if report(batch[0]):
-                store.remove(1)
+            if report(item):
                 sent += 1
-                print("[flush] sent 1, remaining %d" % store.count())
             else:
                 print("[flush] server error, stop")
-                return
+                break
         except Exception as e:
             print("[flush] send failed:", e)
-            return
+            break
+    if sent:
+        try:
+            store.remove(sent)
+        except Exception as e:
+            print("[flush] queue update failed:", e)
+        print("[flush] sent %d, remaining %d" % (sent, store.count()))
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -541,14 +616,18 @@ def distance_m(lat1, lon1, lat2, lon2):
 
 
 def _init_watchdog():
-    """Enable a hardware watchdog if this build exposes machine.WDT.
+    """Enable a hardware watchdog if configured and this build exposes machine.WDT.
 
-    Deliberately defensive: builds without WDT (or with a different API) leave
-    it a no-op. The timeout is generous so a slow cycle (GNSS acquisition plus a
-    few HTTP attempts) cannot trip it; it is fed each loop iteration and during
-    the long blocking calls, so it only fires if the loop truly hangs.
+    Deliberately defensive and off by default (config.WATCHDOG_ENABLED): builds
+    without WDT (or with a different API) leave it a no-op. The timeout is
+    generous so a slow cycle cannot trip it; it is fed each loop iteration,
+    during the long blocking calls, and during idle sleep (see
+    sleep_between_cycles), so it only fires if the loop truly hangs.
     """
     global _wdt
+    if not config.WATCHDOG_ENABLED:
+        print("[wdt] disabled")
+        return
     try:
         from machine import WDT
         _wdt = WDT(120)   # seconds
@@ -613,15 +692,15 @@ def main():
     while True:
         try:
             _feed_wdt()
-            maintain_network()
-            if not _time_ready and network_ok():
+            online = maintain_network()
+            if not _time_ready and online:
                 sync_time()
             # --- status LEDs (only if enabled) ---
             update_leds(True)
             pulse_alive()
 
             # --- flush buffered reports when online ---
-            if network_ok():
+            if online:
                 flush_buffer()
 
             # --- GNSS: power on -> get fix -> power off (battery saving) ---
@@ -660,7 +739,7 @@ def main():
             # --- report or buffer ---
             if pos:
                 payload = build_payload(dev_id, pos)
-                if network_ok():
+                if online:
                     if report(payload):
                         print("[main] reported lat=%.6f lon=%.6f sats=%s" % (
                             pos["lat"], pos["lon"], pos["sats"]))

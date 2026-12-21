@@ -165,8 +165,10 @@ def get_position(timeout_ms=1000, tick=None):
             break
         utime.sleep_ms(10)
     if gga:
-        if rmc and rmc.get('time') == gga.get('time'):
+        # Merge speed from the latest valid RMC. We used to require an exact
+        # GGA/RMC timestamp match, which dropped speed whenever the two
+        # sentences crossed a second; a fresh RMC is close enough here.
+        if rmc:
             gga['speed'] = rmc.get('speed')
-            gga['time'] = rmc.get('time') or gga.get('time')
         return gga
     return None
