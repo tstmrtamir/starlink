@@ -1,0 +1,14 @@
+﻿# Local configuration and runtime data
+tracker-device/config.py
+*.log
+*.db
+*.sqlite*
+*.hash
+.env
+.env.*
+__pycache__/
+*.py[cod]
+
+# Local backups, firmware dumps, and vendor tools
+/tmp/
+/readback_work/
