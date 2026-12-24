@@ -22,20 +22,22 @@ def _recover():
         uos.rename(backup, BUF_FILE)
 
 
-def _read_lines():
+def _lines():
     _recover()
     if not _exists(BUF_FILE):
-        return []
+        return
     with open(BUF_FILE, 'r') as f:
-        return [line for line in f.read().split('\n') if line]
+        for line in f:
+            if line.strip():
+                yield line
 
 
 def _write_lines(lines):
     tmp = BUF_FILE + '.tmp'
     backup = BUF_FILE + '.bak'
     with open(tmp, 'w') as f:
-        if lines:
-            f.write('\n'.join(lines) + '\n')
+        for line in lines:
+            f.write(line.rstrip('\r\n') + '\n')
         f.flush()
     if _exists(backup):
         uos.remove(backup)
@@ -53,11 +55,16 @@ def _write_lines(lines):
 def append(payload):
     _lock.acquire()
     try:
-        lines = _read_lines()
-        if len(lines) >= MAX_ENTRIES:
+        size = 0
+        separator = ''
+        for line in _lines():
+            size += 1
+            separator = '' if line.endswith('\n') else '\n'
+        if size >= MAX_ENTRIES:
             raise OSError('offline queue full')
-        lines.append(ujson.dumps(payload))
-        _write_lines(lines)
+        with open(BUF_FILE, 'a') as f:
+            f.write(separator + ujson.dumps(payload) + '\n')
+            f.flush()
     finally:
         _lock.release()
 
@@ -65,16 +72,51 @@ def append(payload):
 def count():
     _lock.acquire()
     try:
-        return len(_read_lines())
+        return sum(1 for _ in _lines())
     finally:
         _lock.release()
+
+
+def _decode(line):
+    item = ujson.loads(line)
+    if not isinstance(item, dict):
+        raise ValueError('invalid report')
+    return item
+
+
+def _valid_lines():
+    for line in _lines():
+        try:
+            _decode(line)
+        except ValueError:
+            with open(BUF_FILE + '.bad', 'a') as bad:
+                bad.write(line.rstrip('\r\n') + '\n')
+                bad.flush()
+            print('[store] quarantined damaged record')
+            continue
+        yield line
+
+
+def _batch(n):
+    batch = []
+    for line in _lines():
+        batch.append(_decode(line))
+        if len(batch) >= n:
+            break
+    return batch
 
 
 def read_bulk(n):
     _lock.acquire()
     try:
-        # Stop on corruption; skipping lines makes acknowledgements ambiguous.
-        return [ujson.loads(line) for line in _read_lines()[:n]]
+        if n <= 0:
+            return []
+        try:
+            return _batch(n)
+        except ValueError:
+            # Repair before acknowledging any prefix, preserving FIFO order.
+            _write_lines(_valid_lines())
+            return _batch(n)
     finally:
         _lock.release()
 
@@ -82,6 +124,6 @@ def read_bulk(n):
 def remove(n):
     _lock.acquire()
     try:
-        _write_lines(_read_lines()[n:])
+        _write_lines(line for index, line in enumerate(_lines()) if index >= n)
     finally:
         _lock.release()

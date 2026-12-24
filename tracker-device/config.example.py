@@ -16,17 +16,30 @@ SMS_ALLOWED_SENDERS = ()  # local or +976 format
 ADMIN_PASSWORD = ""           # unique strong password; never use the old default
 
 # --- Reporting / movement detection ---
-MOVING_INTERVAL_S = 60      # seconds between reports while moving
-STATIONARY_INTERVAL_S = 600 # seconds between reports while stationary
-MOVE_THRESHOLD_M = 50       # move more than this many meters to be "moving"
-GNSS_TIMEOUT_MS = 40000   # ~40s; shorter saves battery when there is no fix
-GNSS_RETRY_ATTEMPTS = 2    # keep GNSS powered for this many attempts
-GNSS_RETRY_DELAY_S = 15    # brief pause between powered attempts
-GNSS_NO_FIX_INTERVAL_S = 300  # power off after retries before trying again
+DRIVING_INTERVAL_S = 15
+WALKING_INTERVAL_S = 30
+DRIVING_KNOTS = 8
+GNSS_MIN_SATS = 5
+GNSS_MAX_HDOP = 3.5
+STATIONARY_INTERVAL_S = 600 # minimum between fresh, near-anchor idle reports
+MOVE_THRESHOLD_M = 30       # displacement from the last trusted position
+MOTION_CONFIRM_S = 10       # quick follow-up before accepting a departure
+HANDHELD_IDLE_CAP_S = 120   # maximum delay between idle GPS checks
+GNSS_AID_ENABLED = True  # use synchronized UTC and a recent local fix
+GPS_ORBITS_ENABLED = True
+GPS_ORBITS_URL = 'NOAA'  # direct, HTTPS mirror URL, or '' for USB snapshots
+HEARTBEAT_URL = SERVER_URL  # route hb=1 separately on the server; '' disables
+HEARTBEAT_INTERVAL_S = 300
+HEARTBEAT_WIFI_ENABLED = False  # True to scan Wi-Fi with each HTTPS heartbeat
+GNSS_FIRST_FIX_MS = 180000
+GNSS_REACQUIRE_MS = 120000
+GNSS_SEARCH_PAUSE_S = 30
+GNSS_MAX_PAUSE_S = 60
 BULK_SIZE = 20             # maximum individual queued reports per cycle
 
 # --- Power saving ---
-GNSS_POWER_CYCLE = True  # power off GNSS between reports (big battery saving)
+WATCHDOG_TIMEOUT_S = 120  # software watchdog, minimum 120 seconds, 0 disables
+GNSS_POWER_CYCLE = True  # power off during stationary and no-fix pauses
 # --- Status LEDs ---
 LEDS_ENABLED = True        # master switch; False disables all status LEDs
 LEDS_CHARGING_ONLY = True  # on battery keep LEDs dark (except low-battery warning)

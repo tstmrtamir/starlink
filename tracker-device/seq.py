@@ -5,11 +5,14 @@ per report; the boot count (rs) increments per restart. Gaps let the server
 detect missing messages or restarts.
 """
 
+import uos
+
 SEQ_FILE = '/usr/seq.txt'
 BOOT_FILE = '/usr/boot.txt'
 
 _SEQ_PERSIST_EVERY = 10   # write the sequence file every N reports (flash wear)
 _seq = None               # RAM copy of the report sequence counter
+_remaining = 0
 
 
 def _read_counter(path):
@@ -43,17 +46,35 @@ def _next_counter(path):
 def next_seq():
     """Return the next report sequence number (1..9999).
 
-    Kept in RAM and persisted only every _SEQ_PERSIST_EVERY reports to reduce
-    flash wear. The boot counter (rs) still signals restarts, so a small sq
-    regression across a power loss is harmless to the server.
+    Reserve a block before use. Reboots skip unused numbers in that block.
     """
-    global _seq
+    global _seq, _remaining
+    path = SEQ_FILE + '.end'
+    backup = path + '.bak'
     if _seq is None:
-        _seq = _read_counter(SEQ_FILE)
+        _seq = _read_counter(path) or _read_counter(backup)
+        if not _seq:
+            # Legacy firmware may have used nine more numbers after its save.
+            old = _read_counter(SEQ_FILE)
+            if old:
+                _seq = (old + _SEQ_PERSIST_EVERY - 2) % 9999 + 1
+        _remaining = 0
+    if not _remaining:
+        end = (_seq + _SEQ_PERSIST_EVERY - 1) % 9999 + 1
+        with open(path + '.tmp', 'w') as f:
+            f.write(str(end))
+            f.flush()
+        if _read_counter(path + '.tmp') != end:
+            raise OSError('sequence reservation failed')
+        if _read_counter(path):
+            if _read_counter(backup):
+                uos.remove(backup)
+            uos.rename(path, backup)
+        uos.rename(path + '.tmp', path)
+        _remaining = _SEQ_PERSIST_EVERY
     nv = 1 if (_seq <= 0 or _seq >= 9999) else _seq + 1
     _seq = nv
-    if nv % _SEQ_PERSIST_EVERY == 0:
-        _write_counter(SEQ_FILE, nv)
+    _remaining -= 1
     return nv
 
 
