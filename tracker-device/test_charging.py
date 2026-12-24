@@ -10,7 +10,9 @@ import charging
 class ChargingTests(unittest.TestCase):
     def setUp(self):
         self.battery = types.SimpleNamespace(charge_status=Mock(return_value=1), get_voltage=Mock(return_value=3800))
-        modules = patch.dict(sys.modules, battery=self.battery, config=types.SimpleNamespace(CHARGING_ENABLED=True))
+        self.aw2023 = types.SimpleNamespace(show=Mock(), init=Mock())
+        modules = patch.dict(sys.modules, battery=self.battery, config=types.SimpleNamespace(CHARGING_ENABLED=True),
+                             aw2023=self.aw2023)
         modules.start()
         self.addCleanup(modules.stop)
         self.profile = Mock()
@@ -49,7 +51,28 @@ class ChargingTests(unittest.TestCase):
             self.assertEqual(self.c.state, 'charging')
             self.c.tick()
         self.assertEqual(self.c.state, 'full')
-        self.c._close.assert_called_once()
+        self.c._close.assert_not_called()   # bus + LED stay on to show green
+
+    def test_led_red_while_charging_green_when_full(self):
+        self.c._bus = Mock()
+        with patch.object(self.battery, 'charge_status', return_value=1):
+            self.c.tick()   # off -> charging
+        self.assertEqual(self.c.state, 'charging')
+        self.c.aw2023.show.assert_called_with(self.c._bus, 'red')
+        self.c.is_full = Mock(return_value=True)
+        self.c._full = 2
+        with patch.object(self.battery, 'charge_status', return_value=1):
+            self.c.tick()   # charging -> full
+        self.assertEqual(self.c.state, 'full')
+        self.c.aw2023.show.assert_called_with(self.c._bus, 'green')
+
+    def test_led_off_on_usb_removal(self):
+        self.c._bus = Mock()
+        self.c.state = 'charging'
+        with patch.object(self.battery, 'charge_status', return_value=0):
+            self.c.tick()
+        self.assertEqual(self.c.state, 'off')
+        self.c.aw2023.show.assert_called_with(self.c._bus, 'off')
 
     def test_unexpected_status_rearms(self):
         self.c.state = 'charging'

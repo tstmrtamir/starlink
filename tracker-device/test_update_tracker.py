@@ -76,6 +76,41 @@ class UpdateTests(unittest.TestCase):
                 updater.update(None, self.files)
         self.assertEqual(self.current(), self.original)
 
+    def test_add_any_new_module(self):
+        # A new module that has no special-casing anywhere (not charging.py)
+        # must deploy and be removed on rollback via the generic marker.
+        self.files['motion.py'] = b'THRESHOLD = 3\n'
+        updater.update(None, self.files)
+        self.assertEqual(self.current(), {**self.original, **self.files})
+
+    def test_new_module_rollback(self):
+        self.files['motion.py'] = b'THRESHOLD = 3\n'
+        with patch.object(updater, 'matches', side_effect=[True]*5+[False]):
+            with self.assertRaisesRegex(RuntimeError, 'Installed readback'):
+                updater.update(None, self.files)
+        self.assertEqual(self.current(), self.original)
+
+    def test_recover_leftover_new_module_before_update(self):
+        # A previous interrupted update left motion.py plus the marker and PENDING.
+        (self.device / 'motion.py').write_bytes(b'THRESHOLD = 1\n')
+        (self.device / updater.ADDED).write_bytes(b'motion.py')
+        (self.device / updater.PENDING).write_bytes(b'1')
+        self.files['motion.py'] = b'THRESHOLD = 4\n'
+        updater.update(None, self.files)
+        # recover() removed the leftover, then the update re-added it with the marker.
+        self.assertEqual(self.current(), {**self.original, **self.files})
+
+    def test_package_include_config(self):
+        # config.py is excluded by default (settings preserved) and included only
+        # when the --config flag is passed through to package().
+        self.assertNotIn('config.py', updater.package())
+        self.assertIn('config.py', updater.package(include_config=True))
+
+    def test_deploy_config(self):
+        self.files['config.py'] = b'SERVER_URL = "https://example.com"\n'
+        updater.update(None, self.files)
+        self.assertEqual(self.current()['config.py'], b'SERVER_URL = "https://example.com"\n')
+
     def test_wifi_toggle_only_changes_device_setting(self):
         main = self.original['main.py'] + b'# HEARTBEAT_WIFI_ENABLED\n'
         (self.device / 'main.py').write_bytes(main)

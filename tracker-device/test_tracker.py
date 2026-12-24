@@ -51,6 +51,7 @@ class TrackerTests(unittest.TestCase):
         main._last_fix = None
         main._upload_errors = 0
         main._last_network_attempt = None
+        main._sleep_on_battery = None
         main.battery._last_check = None
         main.battery.millivolts = 0
 
@@ -350,8 +351,24 @@ class TrackerTests(unittest.TestCase):
         self.assertIn(('blue', led.OFF), calls)
         self.assertIn(('red', led.OFF), calls)
 
+    def test_sleep_policy_stays_awake_while_charging(self):
+        calls = []
+        with patch.object(main.pm, 'autosleep', lambda flag: calls.append(flag), create=True), \
+             patch.object(main.battery, 'charge_status', return_value=1):
+            main._sleep_on_battery = None
+            main._apply_sleep_policy()   # USB present -> stay awake
+            main._apply_sleep_policy()   # unchanged -> no repeat
+        self.assertEqual(calls, [0])
+        calls = []
+        with patch.object(main.pm, 'autosleep', lambda flag: calls.append(flag), create=True), \
+             patch.object(main.battery, 'charge_status', return_value=0):
+            main._sleep_on_battery = None
+            main._apply_sleep_policy()   # on battery -> auto-sleep
+        self.assertEqual(calls, [1])
+
     def test_leds_show_charging_and_full(self):
-        # charging (not full): red solid, network visible
+        # charging and full: the discrete red LED stays off (charge state is on the
+        # big RGB LED, driven by charging.py). Only the network LED is visible.
         calls = []
         with patch.object(main.config, 'LEDS_ENABLED', True), \
              patch.object(main.config, 'LEDS_CHARGING_ONLY', True), \
@@ -362,9 +379,9 @@ class TrackerTests(unittest.TestCase):
              patch.object(main.battery, 'charge_status', lambda: 1), \
              patch.object(main.battery, 'get_level', lambda: 60):
             main.update_leds(True)
-        self.assertIn(('red', led.ON), calls)
+        self.assertIn(('red', led.OFF), calls)
         self.assertIn(('yellow', led.SLOW), calls)
-        # full: red slow
+        # full: red still off
         calls = []
         with patch.object(main.config, 'LEDS_ENABLED', True), \
              patch.object(main.config, 'LEDS_CHARGING_ONLY', True), \
@@ -375,7 +392,7 @@ class TrackerTests(unittest.TestCase):
              patch.object(main.battery, 'charge_status', lambda: 1), \
              patch.object(main.battery, 'get_level', lambda: 100):
             main.update_leds(True)
-        self.assertIn(('red', led.SLOW), calls)
+        self.assertIn(('red', led.OFF), calls)
 
     def test_low_battery_warning_visible_on_battery(self):
         calls = []

@@ -4,6 +4,7 @@ import ast
 import base64
 import io
 import re
+import runpy
 import sys
 import time
 import tokenize
@@ -18,18 +19,22 @@ BACKUPS = ROOT.parent / 'tmp' / 'tracker-updates'
 NEW = '.zxnew'
 OLD = '.zxold'
 PENDING = '.zxpending'
-ADDED = '.zxaddedcharge'
+ADDED = '.zxadded'
 
 
-def package():
+def package(include_config=False):
     files = {}
     for module in MODULES:
-        if module == 'config':
+        if module == 'config' and not include_config:
             continue
         name = module + '.py'
         data = (ROOT / name).read_bytes()
         compile(data, name, 'exec')
         files[name] = data
+    if include_config:
+        cfg = runpy.run_path(str(ROOT / 'config.py'))
+        if cfg['DEVICE_ID'] or not cfg['SERVER_URL'].startswith('https://'):
+            raise ValueError('Use automatic IMEI and an HTTPS endpoint in config.py')
     return files
 
 
@@ -96,8 +101,11 @@ def recover(port, files):
     if pending:
         print('Restoring interrupted update...', flush=True)
     if ADDED in names:
-        if pending and 'charging.py' in names:
-            remove(port, 'charging.py')
+        if pending:
+            added = read_file(port, ADDED).decode().split('|')
+            for name in added:
+                if name and name in names:
+                    remove(port, name)
         remove(port, ADDED)
     for name in files:
         if name + OLD in names:
@@ -144,8 +152,8 @@ def update(port, files, suffix='', wifi=None):
         raise RuntimeError('Unsupported QuecPython firmware')
     print('Tracker ending', imei[-4:], '- checking application files...', flush=True)
     names = listing(port)
-    managed = (*files, 'config.py')
-    if any(n != 'charging.py' and n not in names and n + OLD not in names for n in managed):
+    managed = tuple(dict.fromkeys((*files, 'config.py')))
+    if 'main.py' not in names and 'main.py' + OLD not in names:
         raise RuntimeError('Expected an installed tracker. For a fresh unit use Install New Tracker.bat.')
     entry = 'main.py' + OLD if 'main.py' + OLD in names and (
         PENDING in names or 'main.py' not in names) else 'main.py'
@@ -154,6 +162,7 @@ def update(port, files, suffix='', wifi=None):
         raise RuntimeError('Unrecognized application. Update refused.')
     recover(port, managed)
     names = listing(port)
+    added = {n for n in files if n not in names and n + OLD not in names}
     no_sim = query(port, 'sim.getStatus()') == '0'
     if wifi is not None:
         if b'HEARTBEAT_WIFI_ENABLED' not in original:
@@ -166,8 +175,8 @@ def update(port, files, suffix='', wifi=None):
         old = {name: original if name == 'main.py' else read_file(port, name)
                for name in files if name in names}
         changes = {n: d for n, d in files.items() if d != old.get(n) and compact(d) != old.get(n)}
-        if 'charging.py' in changes and 'charging.py' not in old:
-            changes = {'charging.py': changes['charging.py'], **changes}
+        # Install new modules first so code that imports them is staged after.
+        changes = {n: changes[n] for n in sorted(changes, key=lambda n: (n not in added, list(files).index(n)))}
     if not changes:
         print('Already up to date. No files written.', flush=True)
         return no_sim
@@ -190,8 +199,9 @@ def update(port, files, suffix='', wifi=None):
             stage(port, name, data)
         if query(port, 'modem.getDevImei()') != imei:
             raise RuntimeError('Device changed during update')
-        if 'charging.py' in changes and 'charging.py' not in old:
-            command(port, "f=open('/usr/%s','wb');f.write(b'1');f.close()" % ADDED)
+        new = added & set(changes)
+        if new:
+            command(port, "f=open('/usr/%s','wb');f.write(%r);f.close()" % (ADDED, '|'.join(sorted(new)).encode()))
         command(port, "f=open('/usr/%s','wb');f.write(b'1');f.close()" % PENDING)
         for name, data in changes.items():
             if name in old:
@@ -209,8 +219,8 @@ def update(port, files, suffix='', wifi=None):
     return no_sim
 
 
-def run(suffix, wifi=None):
-    files = package()
+def run(suffix, wifi=None, include_config=False):
+    files = package(include_config)
     ports = [p.device for p in comports() if (p.vid, p.pid) == (0x2c7c, 0x0903)
              and (p.location or '').endswith('.5')]
     if len(ports) != 1:
@@ -236,12 +246,14 @@ def run(suffix, wifi=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--last4', default='', help='Require this IMEI suffix')
-    parser.add_argument('--wifi', choices=['on', 'off'], help='Only change heartbeat Wi-Fi scanning')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--wifi', choices=['on', 'off'], help='Only change heartbeat Wi-Fi scanning')
+    group.add_argument('--config', action='store_true', help='Also deploy config.py (replaces device settings)')
     args = parser.parse_args()
     if args.last4 and not re.fullmatch(r'\d{4}', args.last4):
         parser.error('Expected four digits')
     try:
-        run(args.last4, None if args.wifi is None else args.wifi == 'on')
+        run(args.last4, None if args.wifi is None else args.wifi == 'on', args.config)
     except (OSError, RuntimeError, SyntaxError, ValueError) as exc:
         print('Update stopped:', exc, file=sys.stderr)
         sys.exit(1)

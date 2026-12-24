@@ -29,12 +29,15 @@ import pm
 import math
 from misc import Power
 
+APP_VERSION = "1.1.0"   # software version; bump this on each code change
+
 _time_ready = False
 _time_base_epoch = None   # Unix epoch at _time_base_ticks (NITZ fallback)
 _time_base_ticks = None
 _last_network_attempt = None
 _upload_errors = 0
 _last_led_status = None
+_sleep_on_battery = None   # cached autosleep state (True = on battery)
 _wdt = None
 _pulse_until = None
 PULSE_MS = 300   # one-shot "alive" LED pulse duration (ms)
@@ -59,6 +62,19 @@ def leds_visible():
     return True
 
 
+def _apply_sleep_policy():
+    """Stay awake while charging; auto-sleep on battery to save power."""
+    global _sleep_on_battery
+    on_battery = battery.charge_status() != 1
+    if on_battery == _sleep_on_battery:
+        return
+    _sleep_on_battery = on_battery
+    try:
+        pm.autosleep(1 if on_battery else 0)
+    except Exception as exc:
+        print('[pm] autosleep failed:', exc)
+
+
 def update_leds(force=False):
     """Advance blinks and periodically refresh network and power indications."""
     global _last_led_status, _pulse_until
@@ -78,16 +94,12 @@ def update_leds(force=False):
     usb = battery.charge_status()
     level = battery.get_level()
     charging = usb == 1
-    full = charging and level >= config.LED_FULL_PERCENT
     low = level <= config.LOW_BATTERY_PERCENT
     visible = (not config.LEDS_CHARGING_ONLY) or charging
 
-    # Red = power/charge. Low battery is a warning and stays visible on battery.
-    if charging and not full:
-        led.set('red', led.ON)      # charging
-    elif charging and full:
-        led.set('red', led.SLOW)    # fully charged
-    elif low:
+    # Red = low-battery warning only. Charge state is shown on the big RGB LED
+    # (driven by charging.py: red while charging, green when full).
+    if low:
         led.set('red', led.FAST)    # low-battery warning
     else:
         led.set('red', led.OFF)
@@ -451,7 +463,7 @@ def build_restart_payload(dev_id):
         "ro": 1 if ni["roaming"] else 0,   # 1 = roaming (non-home network)
         "mc": ni["mcc"],             # current MCC (e.g. "428")
         "mn": ni["mnc"],             # current MNC (e.g. "88")
-        "sv": config.APP_VERSION,    # software version
+        "sv": APP_VERSION,           # software version
     }
 
 
@@ -471,7 +483,7 @@ def build_status_reply():
     else:
         loc = "searching"
     rst = seq.current_boot()
-    return "Bat:%d%% %sV\nLoc:%s\nRst:%d\nIMEI:%s" % (bat, bv, loc, rst, get_imei())
+    return "Bat:%d%% %sV\nLoc:%s\nRst:%d\nIMEI:%s\nVer:%s" % (bat, bv, loc, rst, get_imei(), APP_VERSION)
 
 
 def build_sms_payload(phone, text):
@@ -978,10 +990,10 @@ def main():
         ni["roaming"], ni["home_mcc"], ni["home_mnc"], ni["mcc"], ni["mnc"]))
 
     dev_id = get_device_id()
-    print("[main] device_id=%s" % dev_id)
+    print("[main] device_id=%s version=%s" % (dev_id, APP_VERSION))
 
     init_sms()
-    pm.autosleep(1)   # enable module auto-sleep for battery saving
+    _apply_sleep_policy()   # auto-sleep only on battery; stay awake while charging
 
     charger = None
     if getattr(config, 'CHARGING_ENABLED', False):
@@ -1011,6 +1023,7 @@ def main():
     while True:
         try:
             _feed_wdt()
+            _apply_sleep_policy()
             if charger is not None:
                 charger.tick()
             cycle_start = utime.ticks_ms()

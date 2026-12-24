@@ -41,12 +41,15 @@ class Charger:
     def __init__(self):
         import battery
         import config
+        import aw2023
         self.battery = battery
         self.config = config
+        self.aw2023 = aw2023
         self.state = 'off'
         self._bus = None
         self._pin30 = None
         self._pin40 = None
+        self._pin37 = None
         self._full = 0
 
     # -- low-level I/O -------------------------------------------------
@@ -55,13 +58,19 @@ class Charger:
         # Keep GPIO40 high for the whole session: dropping it drops USB.
         if self._pin40 is None:
             self._pin40 = Pin(Pin.GPIO40, Pin.OUT, Pin.PULL_DISABLE, 1)
+        if self._pin37 is None:
+            self._pin37 = Pin(Pin.GPIO37, Pin.OUT, Pin.PULL_DISABLE, 1)
         if self._pin30 is None:
             self._pin30 = Pin(Pin.GPIO30, Pin.OUT, Pin.PULL_DISABLE, 1)
         if self._bus is None:
             self._bus = I2C(I2C.I2C0, I2C.STANDARD_MODE, 1)
+            try:
+                self.aw2023.init(self._bus)
+            except Exception as exc:
+                print('[charge] LED init failed:', exc)
 
     def _close(self):
-        if self._bus is None and self._pin30 is None and self._pin40 is None:
+        if self._bus is None and self._pin30 is None and self._pin40 is None and self._pin37 is None:
             return
         from machine import Pin
         if self._bus is not None:
@@ -76,6 +85,12 @@ class Charger:
             except Exception:
                 pass
             self._pin30 = None
+        if self._pin37 is not None:
+            try:
+                Pin(Pin.GPIO37, Pin.IN, Pin.PULL_DISABLE)
+            except Exception:
+                pass
+            self._pin37 = None
         if self._pin40 is not None:
             try:
                 Pin(Pin.GPIO40, Pin.IN, Pin.PULL_DISABLE)
@@ -130,20 +145,36 @@ class Charger:
         self._rd(1); self._wr(1, 0x48)
 
     # -- public API ----------------------------------------------------
+    def _stop(self):
+        """Raise GPIO30 (charger disabled) while keeping the bus + LED power on."""
+        if self._pin30 is not None:
+            self._pin30.write(1)
+
+    def _led(self, color):
+        """Best-effort status LED update; never faults the charger."""
+        try:
+            if self._bus is None:
+                return
+            self.aw2023.show(self._bus, color)
+        except Exception as exc:
+            print('[charge] LED %s failed:' % color, exc)
+
     def enable(self):
         """Open the bus, run the factory sequence, and enable charging."""
         try:
             if (not getattr(self.config, 'CHARGING_ENABLED', False)
                     or self.state not in ('off', 'full') or self.battery.charge_status() != 1):
                 return False
-            if self.is_full():
-                self.state = 'full'
-                return False
             self._guard()
             self._open()
+            if self.is_full():
+                self.state = 'full'
+                self._led('green')
+                return False
             self._sequence()
             self.state = 'charging'
             self._full = 0
+            self._led('red')
             return True
         except Exception as exc:
             print('[charge] enable failed:', exc)
@@ -155,10 +186,11 @@ class Charger:
         self.state = 'fault'
 
     def disable(self):
-        """Stop charging and release GPIO30/GPIO40 and the bus."""
+        """Stop charging, turn the LED off, and release the bus + pins."""
         try:
             if self._pin30 is not None:
                 self._pin30.write(1)
+            self._led('off')
         except Exception as exc:
             print('[charge] disable write failed:', exc)
         self._close()
@@ -203,7 +235,8 @@ class Charger:
                 self._full += 1
                 if self._full >= 3:
                     print('[charge] full, stopping')
-                    self.disable()
+                    self._stop()
+                    self._led('green')
                     self.state = 'full'
             else:
                 self._full = 0

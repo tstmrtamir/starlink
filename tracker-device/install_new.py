@@ -10,7 +10,7 @@ import serial
 from serial.tools.list_ports import comports
 
 ROOT = pathlib.Path(__file__).resolve().parent
-MODULES = ('battery', 'charging', 'led', 'seq', 'store', 'gpsnav', 'orbits', 'gnss', 'config', 'main')
+MODULES = ('battery', 'charging', 'aw2023', 'led', 'seq', 'store', 'gpsnav', 'orbits', 'gnss', 'config', 'main')
 FIRMWARE = 'EG800ZEULAR05A01M04_OCPU_QPY'
 
 
