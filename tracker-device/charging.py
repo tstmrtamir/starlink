@@ -70,7 +70,7 @@ class Charger:
                 print('[charge] LED init failed:', exc)
 
     def _close(self):
-        if self._bus is None and self._pin30 is None and self._pin40 is None and self._pin37 is None:
+        if self._bus is None and self._pin30 is None and self._pin37 is None:
             return
         from machine import Pin
         if self._bus is not None:
@@ -91,12 +91,8 @@ class Charger:
             except Exception:
                 pass
             self._pin37 = None
-        if self._pin40 is not None:
-            try:
-                Pin(Pin.GPIO40, Pin.IN, Pin.PULL_DISABLE)
-            except Exception:
-                pass
-            self._pin40 = None
+        # GPIO40 stays driven high for the whole session: it powers the shared
+        # I2C bus, and dropping it disconnects USB on this board.
 
     def _rd(self, reg):
         buf = bytearray([0xA5])
@@ -186,7 +182,10 @@ class Charger:
         self.state = 'fault'
 
     def disable(self):
-        """Stop charging, turn the LED off, and release the bus + pins."""
+        """Stop charging, turn the LED off, and release the bus, GPIO30 and GPIO37.
+
+        GPIO40 stays high: it powers the shared bus and USB.
+        """
         try:
             if self._pin30 is not None:
                 self._pin30.write(1)
@@ -200,9 +199,13 @@ class Charger:
         return self._rd(0) == self.REG00_CHARGING
 
     def _voltage(self):
+        # Charging terminal voltage sits well above the resting cell (IR rise):
+        # 4.13 V resting read 4.27 V as charge current started on 0635. Accept up
+        # to 4.30 V so the CHARGING_FULL_MV logic sees the real level; outside
+        # 3.40-4.30 V the reading is unusable and charging stops as a fault.
         mv = self.battery.get_voltage()
-        if not 3400 < mv <= 4230:
-            raise ValueError('invalid or unsafe supply reading')
+        if not 3400 < mv <= 4300:
+            raise ValueError('invalid or unsafe supply reading: %s mV' % mv)
         return mv
 
     def is_full(self):

@@ -186,6 +186,55 @@ class ChargingTests(unittest.TestCase):
         self.assertEqual(writes[-1], (1, 0x48))
         c._pin30.write.assert_any_call(0)   # GPIO30 low (enable)
 
+    def test_close_keeps_gpio40_high(self):
+        # GPIO40 powers the shared bus and USB; disabling must never release it.
+        modes = {}
+
+        class Pin:
+            GPIO30, GPIO37, GPIO40 = 30, 37, 40
+            OUT, IN, PULL_DISABLE = 1, 0, 0
+
+            def __init__(self, gpio, mode, pull, level=0):
+                modes[gpio] = mode
+
+            def write(self, value):
+                pass
+
+        class I2C:
+            I2C0, STANDARD_MODE = 0, 1
+
+            def __init__(self, *args):
+                pass
+
+            def read(self, *args):
+                return 0
+
+            def write(self, *args):
+                return 0
+
+            def close(self):
+                pass
+
+        machine = types.SimpleNamespace(Pin=Pin, I2C=I2C)
+        c = charging.Charger()
+        with patch.dict(sys.modules, machine=machine):
+            c._open()
+            c._close()
+        self.assertIsNotNone(c._pin40)
+        self.assertEqual(modes.get(40), Pin.OUT)
+
+    def test_voltage_accepts_charging_terminal_levels(self):
+        c = charging.Charger()
+        # 4271 mV was the real charging terminal reading on 0635 (resting 4130 mV).
+        for mv in (4240, 4271):
+            with patch.object(self.battery, 'get_voltage', return_value=mv):
+                self.assertEqual(c._voltage(), mv)
+                self.assertTrue(c.is_full())   # above CHARGING_FULL_MV (4180)
+        for bad in (0, 3400, 4301):
+            with patch.object(self.battery, 'get_voltage', return_value=bad):
+                with self.assertRaises(ValueError):
+                    c._voltage()
+
 
 if __name__ == '__main__':
     unittest.main()

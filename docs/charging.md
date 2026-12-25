@@ -21,6 +21,10 @@ the driver never invents register values.
 | Charger I²C | `I2C0` group 1 | Address `0x6A` (read *and* write). |
 | Shared bus | — | `0x26` motion sensor, `0x45` AW2023 LED ride the same bus/GPIO40. |
 
+Both `charging.py` and `motion.py` raise GPIO40 before touching I2C0 group 1
+and **never release it**: deasserting GPIO40 disconnects USB on 0635. Only the
+peripheral pins (GPIO30, GPIO37, GPIO23) are released when a driver closes.
+
 The driver also uses GPIO37 and the same bus/GPIO40 for the AW2023 RGB status
 LED (`aw2023.py`): **red while charging, green when full, off on USB removal**.
 The LED is best-effort — a failure never faults the charger.
@@ -73,6 +77,11 @@ Observed register values:
 - `REG00 == 0xD0` means **charging**; `0xC0` means ready/stopped.
 - Registers persist across VM soft-restarts (the charger IC stays powered while
   USB is present) and reset to defaults on a full USB power cycle.
+- Charging terminal voltage is higher than the resting cell (IR rise): on 0635
+  a cell resting at ~4.13 V read **4271 mV** as charge current started. The
+  driver therefore accepts readings in **3.40–4.30 V**; `CHARGING_FULL_MV`
+  (4180 mV) still drives the stop decision, and anything outside the window is
+  a fault that stops charging.
 
 ## Charge behaviour (bench-verified)
 

@@ -10,7 +10,7 @@ import serial
 from serial.tools.list_ports import comports
 
 ROOT = pathlib.Path(__file__).resolve().parent
-MODULES = ('battery', 'charging', 'aw2023', 'motion', 'led', 'seq', 'store', 'gpsnav', 'orbits', 'gnss', 'config', 'main')
+MODULES = ('battery', 'charging', 'aw2023', 'motion', 'httpka', 'led', 'seq', 'store', 'gpsnav', 'orbits', 'gnss', 'config', 'main')
 FIRMWARE = 'EG800ZEULAR05A01M04_OCPU_QPY'
 
 
@@ -119,7 +119,8 @@ def monitor(port, no_sim=False):
     while time.monotonic() < deadline:
         line = port.readline().decode(errors='replace').strip()
         if line.startswith(('[wdt]', '[net] ready=', '[net] roaming=', '[http] status=',
-                            '[gnss] fix=', '=== ZX', '[main] restart event')):
+                            '[http] upload failed:', '[charge]', '[gnss] fix=',
+                            '=== ZX', '[main] restart event')):
             print(line, flush=True)
         if line.startswith('=== ZX910 tracker starting ==='):
             started = True

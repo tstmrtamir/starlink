@@ -11,13 +11,13 @@ import sim
 import net
 import dataCall
 import modem
-import request
 import sys
 
 # Ensure /usr is importable (where gnss.py and config.py are stored).
 if '/usr' not in sys.path:
     sys.path.append('/usr')
 
+import httpka
 import gnss
 import config
 import battery
@@ -587,35 +587,20 @@ def init_sms():
 def report(payload, url=None):
     global _upload_errors
     _feed_wdt()
-    resp = None
     try:
         data = ujson.dumps(payload)
         headers = {"Content-Type": "application/json"}
-        try:
-            resp = request.post(url or config.SERVER_URL, data=data, headers=headers,
-                                timeout=8 if url else config.HTTP_TIMEOUT_S)
-        except TypeError as exc:
-            # Never replay a POST on an internal TypeError.
-            if 'unexpected keyword' not in str(exc) or 'timeout' not in str(exc):
-                raise
-            if url:
-                return False
-            resp = request.post(config.SERVER_URL, data=data, headers=headers)
+        status = httpka.post(url or config.SERVER_URL, data, headers,
+                             timeout=8 if url else config.HTTP_TIMEOUT_S)
         if not url:
             _upload_errors = 0
-        print("[http] status=%s" % resp.status_code)
-        return resp.status_code in (200, 201)
+        print("[http] status=%s" % status)
+        return status in (200, 201)
     except Exception as e:
         if not url and isinstance(e, OSError) and _upload_errors < 3:
             _upload_errors += 1
         print("[http] upload failed:", e)
         return False
-    finally:
-        if resp is not None:
-            try:
-                resp.close()
-            except Exception as e:
-                print("[http] close failed:", e)
 
 
 def report_live(payload, url=None):
@@ -641,6 +626,12 @@ def report_live(payload, url=None):
         except Exception as exc:
             print("[store] queue update failed:", exc)
         print("[main] sent report + %d queued" % len(backlog))
+        return True
+    if _upload_errors == 0 and report(payload, url):
+        # The receiver answered but rejected the array (for example a server
+        # that only accepts single objects): still send the live record so
+        # tracking continues, and keep the backlog queued for a later flush.
+        print("[main] batch rejected, live report sent alone")
         return True
     return False
 

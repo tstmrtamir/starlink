@@ -126,8 +126,7 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNone(gnss._parse(nmea('GNGGA,123,4807.038,N,,E,1,08,1.0,545.4,M'))['lon'])
 
     def test_stalled_session_recovers_once_until_server_responds(self):
-        response = types.SimpleNamespace(status_code=500, close=lambda: None)
-        with patch.object(main.request, 'post', side_effect=OSError('timeout'), create=True) as post, \
+        with patch.object(main.httpka, 'post', side_effect=OSError('timeout')) as post, \
              patch.object(main.net, 'getState', return_value=([0],[5]), create=True), \
              patch.object(main.dataCall, 'getInfo', return_value=(1,0,[1]), create=True), \
              patch.object(main.dataCall, 'activate', return_value=0, create=True) as up, \
@@ -146,7 +145,7 @@ class TrackerTests(unittest.TestCase):
             down.assert_called_once_with(main.config.PDP_PROFILE)
             up.assert_called_once_with(main.config.PDP_PROFILE)
             post.side_effect = None
-            post.return_value = response
+            post.return_value = 500
             for _ in range(4):
                 self.assertFalse(main.report({}))
                 main.maintain_network()
@@ -879,12 +878,10 @@ class TrackerTests(unittest.TestCase):
         finally:
             store.MAX_ENTRIES = old
 
-    def test_http_response_closed_even_on_error_status(self):
-        response = types.SimpleNamespace(status_code=500, closed=False)
-        response.close = lambda: setattr(response, 'closed', True)
-        main.request.post = lambda *a, **kw: response
-        self.assertFalse(main.report({'id': 'test'}))
-        self.assertTrue(response.closed)
+    def test_report_returns_false_on_error_status(self):
+        with patch.object(main.httpka, 'post', return_value=500) as post:
+            self.assertFalse(main.report({'id': 'test'}))
+        post.assert_called_once()
 
     def test_gga_quality(self):
         for fix, sats, hdop, expected in [
@@ -964,6 +961,23 @@ class TrackerTests(unittest.TestCase):
              patch.object(main, 'report', return_value=True) as report:
             self.assertTrue(main.report_live({'sq': 11}))
         report.assert_called_once_with({'sq': 11}, None)
+
+    def test_report_live_falls_back_to_single_when_batch_rejected(self):
+        with patch.object(main.store, 'read_bulk', return_value=[{'sq': 9}]), \
+             patch.object(main.store, 'remove') as remove, \
+             patch.object(main, 'report', side_effect=[False, True]) as report:
+            main._upload_errors = 0
+            self.assertTrue(main.report_live({'sq': 11}))
+        self.assertEqual(report.call_args_list[0].args[0], [{'sq': 11}, {'sq': 9}])
+        self.assertEqual(report.call_args_list[1].args[0], {'sq': 11})
+        remove.assert_not_called()
+
+    def test_report_live_no_fallback_on_network_error(self):
+        with patch.object(main.store, 'read_bulk', return_value=[{'sq': 9}]), \
+             patch.object(main, 'report', return_value=False) as report:
+            main._upload_errors = 1
+            self.assertFalse(main.report_live({'sq': 11}))
+        report.assert_called_once()
 
     def test_flush_batches_and_removes_whole_queue(self):
         for i in range(5):
@@ -1055,7 +1069,7 @@ class TrackerTests(unittest.TestCase):
             post.assert_not_called()
 
     def test_internal_type_error_never_replays_post(self):
-        with patch.object(main.request, 'post', side_effect=TypeError('internal'), create=True) as post:
+        with patch.object(main.httpka, 'post', side_effect=TypeError('internal')) as post:
             self.assertFalse(main.report({}))
             post.assert_called_once()
 
@@ -1095,6 +1109,21 @@ class TrackerTests(unittest.TestCase):
             sender[0] = '+97699999999'
             main.sms_callback((0, 3, 0))
         self.assertEqual(restarts, [True])
+
+    def test_main_local_imports_after_sys_path(self):
+        # On the tracker the boot loader does not have /usr on sys.path, so
+        # project modules (httpka, gnss, ...) must be imported after the append.
+        root = pathlib.Path(__file__).resolve().parent
+        lines = (root / 'main.py').read_text(encoding='utf-8').splitlines()
+        setup = next(number for number, line in enumerate(lines, 1)
+                     if line.strip().startswith("sys.path.append('/usr')"))
+        local = {p.stem for p in root.glob('*.py')}
+        for number, line in enumerate(lines, 1):
+            if line.startswith(('import ', 'from ')):
+                name = line.split()[1].split('.')[0].rstrip(',')
+                if name in local:
+                    self.assertGreater(number, setup,
+                                       'main.py imports %s before /usr is on sys.path' % name)
 
 
 if __name__ == '__main__':

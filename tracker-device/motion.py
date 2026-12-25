@@ -7,6 +7,8 @@ registers 0x02..0x07 (16-bit signed little-endian, ~16000 counts = 1g).
 
 Each read opens the bus, wakes the sensor, samples, and releases the bus again,
 so it can share I2C0 group 1 with the charger (which owns the bus while on USB).
+GPIO40 gates the shared bus power and must stay high: releasing it drops USB on
+this board, so it is raised on first use and never lowered.
 """
 
 ADDR = 0x26
@@ -27,6 +29,8 @@ class Motion:
         import utime
         from machine import I2C, Pin
         if self._pin40 is None:
+            # Shared bus power: raise once, never release (dropping GPIO40
+            # disconnects USB on this board).
             self._pin40 = Pin(Pin.GPIO40, Pin.OUT, Pin.PULL_DISABLE, 1)
         if self._pin23 is None:
             self._pin23 = Pin(Pin.GPIO23, Pin.OUT, Pin.PULL_DISABLE, 1)
@@ -49,12 +53,7 @@ class Motion:
             except Exception:
                 pass
             self._pin23 = None
-        if self._pin40 is not None:
-            try:
-                Pin(Pin.GPIO40, Pin.IN, Pin.PULL_DISABLE)
-            except Exception:
-                pass
-            self._pin40 = None
+        # GPIO40 stays driven high: it powers the shared bus and USB.
 
     def _rd(self, reg):
         buf = bytearray([0xa5])
