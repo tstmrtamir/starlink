@@ -618,6 +618,33 @@ def report(payload, url=None):
                 print("[http] close failed:", e)
 
 
+def report_live(payload, url=None):
+    """Send a live report, piggybacking queued records in the same POST.
+
+    When the report targets the shared endpoint and records are queued, the
+    report and the backlog go out as one JSON array (one TLS handshake); on
+    success the backlog is removed. A separate endpoint (a distinct heartbeat
+    URL) is sent alone.
+    """
+    if url is not None:
+        return report(payload, url)
+    try:
+        backlog = store.read_bulk(config.BULK_SIZE)
+    except Exception as exc:
+        print("[store] queue read failed:", exc)
+        backlog = []
+    if not backlog:
+        return report(payload, url)
+    if report([payload] + backlog, url):
+        try:
+            store.remove(len(backlog))
+        except Exception as exc:
+            print("[store] queue update failed:", exc)
+        print("[main] sent report + %d queued" % len(backlog))
+        return True
+    return False
+
+
 def buffer_report(payload):
     try:
         store.append(payload)
@@ -665,11 +692,12 @@ def maintain_network():
     return network_ok()
 
 
-def flush_buffer(budget_ms=10000):
-    """Send queued reports oldest-first in a bounded burst.
+def flush_buffer():
+    """Send the queued backlog as a single batched POST (a JSON array).
 
-    Reads the backlog once and removes the successfully-sent prefix in a single
-    rewrite, so flushing N items is O(N) flash writes instead of O(N^2).
+    The batch is atomic: the server must accept every record and return 200/201
+    only when none failed, so the device removes the whole prefix on success and
+    retries the whole batch on any error.
     """
     try:
         batch = store.read_bulk(config.BULK_SIZE)
@@ -678,29 +706,21 @@ def flush_buffer(budget_ms=10000):
         return
     if not batch:
         return
-    started = utime.ticks_ms()
-    sent = 0
-    for item in batch:
-        if utime.ticks_diff(utime.ticks_ms(), started) >= budget_ms:
-            break
-        _feed_wdt()
-        if not network_ok():
-            break
-        try:
-            if report(item):
-                sent += 1
+    _feed_wdt()
+    if not network_ok():
+        return
+    try:
+        if report(batch):
+            try:
+                store.remove(len(batch))
+            except Exception as e:
+                print("[flush] queue update failed:", e)
             else:
-                print("[flush] server error, stop")
-                break
-        except Exception as e:
-            print("[flush] send failed:", e)
-            break
-    if sent:
-        try:
-            store.remove(sent)
-        except Exception as e:
-            print("[flush] queue update failed:", e)
-        print("[flush] sent %d, remaining %d" % (sent, store.count()))
+                print("[flush] sent %d, remaining %d" % (len(batch), store.count()))
+        else:
+            print("[flush] server error, stop")
+    except Exception as e:
+        print("[flush] send failed:", e)
 
 
 def distance_m(lat1, lon1, lat2, lon2):
@@ -970,7 +990,7 @@ def _heartbeat():
         shared = url == config.SERVER_URL
         if shared:
             event['rs'] = seq.current_boot()
-        sent = report(event, None if shared else url)
+        sent = report_live(event, None if shared else url)
         print('[heartbeat] sent=%s wifi_count=%s' % (sent, len(wifi) if wifi is not None else 'skipped'))
         return sent
     except Exception as exc:
@@ -1041,7 +1061,7 @@ def main():
 
     # --- send restart event once per boot (or buffer if offline) ---
     rp = build_restart_payload(dev_id)
-    if network_ok() and report(rp):
+    if network_ok() and report_live(rp):
         print("[main] restart event sent (rs=%s)" % rp["rs"])
     else:
         if buffer_report(rp):
@@ -1103,13 +1123,13 @@ def main():
             if not _time_ready and online:
                 sync_time()
             payload = build_payload(dev_id, pos) if publish else None
-            if online:
+            if online and not publish:
                 flush_buffer()
 
             # --- report or buffer ---
             if publish:
                 if online:
-                    if report(payload):
+                    if report_live(payload):
                         print("[main] reported lat=%.6f lon=%.6f sats=%s" % (
                             pos["lat"], pos["lon"], pos["sats"]))
                     else:

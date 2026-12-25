@@ -140,7 +140,9 @@ Only enabled SMS handling and an allowed sender produce these records. They ente
 | Heartbeat | Skipped or dropped | No backfill. Track last receipt separately from last known GPS position. |
 
 - Return **HTTP 200 or 201** after accepting a record, including a recognized retry. The device checks the response status. No response JSON is required. A 202 or 204 is treated as failure.
-- The persistent queue holds at most 500 entries across all queued types, potentially fewer if flash fills. A full queue refuses new entries. The current flush attempts up to 20 records, one POST per record, oldest first, with a 10-second budget checked between requests. One slow request can exceed the budget.
+- The persistent queue holds at most 500 entries across all queued types, potentially fewer if flash fills. A full queue refuses new entries. The current flush sends up to 20 records in a single POST as a **JSON array**, oldest first. The server must accept the array and process it **atomically** — return 200/201 only if every record is accepted — so the device removes the whole batch on success and retries the whole batch on any error.
+
+The batch body is a JSON array of the individual records, e.g. `[{...gps...},{...gps...},{...restart...}]`. A receiver that currently reads one object per POST should first `json.loads` the body, then branch on the parsed type: a `list` is a queued batch (process each element in order, store all or none), while a `dict` is a single live report (process as before).
 - A failed queued item stops that flush. Current reports can still arrive ahead of older queued data. An interrupted acknowledgement can cause duplicate delivery. With null `ts`, avoid deduplicating on sequence alone.
 - Keep device and server times separately. When device time is unknown, receipt time is an estimate only. Limit access to device and SIM identifiers, precise locations, Wi-Fi identifiers, phone numbers and message text.
 

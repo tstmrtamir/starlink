@@ -495,6 +495,28 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result['speed'], 1.5)
 
+    def test_flush_buffer_batches_into_one_post(self):
+        batch = [{'sq': 1}, {'sq': 2}, {'sq': 3}]
+        with patch.object(main.store, 'read_bulk', return_value=batch), \
+             patch.object(main.store, 'remove') as remove, \
+             patch.object(main.store, 'count', return_value=0), \
+             patch.object(main, 'network_ok', return_value=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main, 'report', return_value=True) as report:
+            main.flush_buffer()
+        report.assert_called_once_with(batch)   # one POST, the whole array
+        remove.assert_called_once_with(3)       # remove the whole batch
+
+    def test_flush_buffer_keeps_queue_on_server_error(self):
+        batch = [{'sq': 1}, {'sq': 2}]
+        with patch.object(main.store, 'read_bulk', return_value=batch), \
+             patch.object(main.store, 'remove') as remove, \
+             patch.object(main, 'network_ok', return_value=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main, 'report', return_value=False):
+            main.flush_buffer()
+        remove.assert_not_called()   # atomic: nothing removed on failure
+
     def test_seq_persists_periodically(self):
         seqmod = main.seq
         seqmod.SEQ_FILE = os.path.join(self.tmp.name, 'seq.txt')
@@ -545,7 +567,7 @@ class TrackerTests(unittest.TestCase):
         with patch.multiple(main, wait_network=lambda: True, init_sms=lambda: None,
                             get_device_id=lambda: 'test', build_restart_payload=lambda _: {'rs':1},
                             maintain_network=lambda: True, network_ok=lambda: True,
-                            report=lambda _: True, _time_ready=True, _save_hint=lambda p: None,
+                            report=lambda p, url=None: True, _time_ready=True, _save_hint=lambda p: None,
                             sleep_with_leds=lambda ms: None,
                             flush_buffer=flush,
                             build_payload=lambda dev,p: published.append(p) or {}, sleep_between_cycles=sleep), \
@@ -561,10 +583,10 @@ class TrackerTests(unittest.TestCase):
                 main.main()
         self.assertEqual(published, [dict(stopped, speed=25)])
         self.assertEqual(starts, [True,True,False,False,True,True,True,False,False,False])
-        self.assertEqual(events, [180000,'off','flush','on',180000,'flush',120000,'flush']
+        self.assertEqual(events, [180000,'off','flush','on',180000,120000,'flush']
                          + [120000,'off','flush','on']*3
                          + [120000,'flush']*3 + [120000,'off','flush'])
-        self.assertEqual(sleeps, [5000,1000,30000,30000,60000,60000,30000,30000,30000,60000])
+        self.assertEqual(sleeps, [5000,15000,30000,30000,60000,60000,30000,30000,30000,60000])
 
     def test_heartbeat_waits_for_gps_fix_or_timeout(self):
         class StopLoop(BaseException):
@@ -929,29 +951,38 @@ class TrackerTests(unittest.TestCase):
                                   (70,5000,None),(80,7000,None)])
         self.assertEqual(reports,[0,40])
 
-    def test_flush_budget_preserves_unsent_tail(self):
-        for i in range(20):
-            store.append({'id': i})
-        with patch.object(main.utime, 'ticks_ms', side_effect=[0,0,25000], create=True), \
-             patch.object(main.utime, 'ticks_diff', lambda a,b: a-b, create=True), \
-             patch.object(main, 'network_ok', return_value=True), patch.object(main, 'report', return_value=True):
-            main.flush_buffer()
-        self.assertEqual(store.count(), 19)
-        self.assertEqual(store.read_bulk(1), [{'id':1}])
+    def test_report_live_piggybacks_queue(self):
+        with patch.object(main.store, 'read_bulk', return_value=[{'sq': 9}, {'sq': 10}]), \
+             patch.object(main.store, 'remove') as remove, \
+             patch.object(main, 'report', return_value=True) as report:
+            self.assertTrue(main.report_live({'sq': 11}))
+        report.assert_called_once_with([{'sq': 11}, {'sq': 9}, {'sq': 10}], None)
+        remove.assert_called_once_with(2)
 
-    def test_flush_sends_individual_records_and_stops_on_failure(self):
-        store.append({'id': 1})
-        store.append({'id': 2})
-        calls = []
-        def send(record):
-            calls.append(record)
-            return record['id'] == 1
-        with patch.object(main.utime, 'ticks_ms', return_value=0, create=True), \
-             patch.object(main.utime, 'ticks_diff', lambda a,b: a-b, create=True), \
-             patch.object(main, 'network_ok', lambda: True), patch.object(main, 'report', send):
+    def test_report_live_sends_alone_when_queue_empty(self):
+        with patch.object(main.store, 'read_bulk', return_value=[]), \
+             patch.object(main, 'report', return_value=True) as report:
+            self.assertTrue(main.report_live({'sq': 11}))
+        report.assert_called_once_with({'sq': 11}, None)
+
+    def test_flush_batches_and_removes_whole_queue(self):
+        for i in range(5):
+            store.append({'id': i})
+        with patch.object(main, 'network_ok', return_value=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main, 'report', return_value=True) as report:
             main.flush_buffer()
-        self.assertEqual(calls, [{'id': 1}, {'id': 2}])
-        self.assertEqual(store.read_bulk(2), [{'id': 2}])
+        self.assertEqual(report.call_args.args[0], [{'id': i} for i in range(5)])
+        self.assertEqual(store.count(), 0)
+
+    def test_flush_keeps_queue_when_server_rejects_batch(self):
+        for i in range(3):
+            store.append({'id': i})
+        with patch.object(main, 'network_ok', return_value=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main, 'report', return_value=False):
+            main.flush_buffer()
+        self.assertEqual(store.count(), 3)
 
     def test_silent_uart_cannot_replay_old_fix(self):
         old = (nmea('GNGGA,123,4807.038,N,01131.000,E,1,08,1.0,545.4,M') + '\n').encode()
