@@ -157,6 +157,13 @@ def sleep_between_cycles(milliseconds):
         utime.sleep_ms(step)
         _feed_wdt()
         milliseconds -= step
+        # A USB plug-in wakes the module from light sleep; end the nap so
+        # charging (and the red LED) start immediately instead of next cycle.
+        if _sleep_on_battery and battery.charge_status() == 1:
+            break
+        # Wake promptly when the accelerometer notices movement (on battery).
+        if _sleep_on_battery and _stationary and _motion is not None and _motion_moving():
+            break
 
 
 def get_device_id():
@@ -863,12 +870,25 @@ def _feed_wdt():
 
 _heartbeat_at = None
 _stationary = False
+_motion = None   # DA215S accelerometer (created at boot when MOTION_ENABLED)
 
 
 def _arm_heartbeat(now):
     global _heartbeat_at
-    seconds = getattr(config, 'HEARTBEAT_INTERVAL_S', 300)
+    seconds = (getattr(config, 'HEARTBEAT_PARKED_INTERVAL_S', 900) if _stationary
+               else getattr(config, 'HEARTBEAT_INTERVAL_S', 300))
     _heartbeat_at = utime.ticks_add(now, seconds * 1000)
+
+
+def _motion_moving():
+    """Poll the accelerometer once; return True if it detected movement."""
+    global _motion
+    if _motion is None:
+        return False
+    try:
+        return _motion.moving()
+    except Exception:
+        return False
 
 
 def _strongest_wifi(rows):
@@ -966,7 +986,7 @@ def _gnss_tick():
 
 
 def main():
-    global _last_fix, _heartbeat_at, _stationary
+    global _last_fix, _heartbeat_at, _stationary, _motion
     print("=== ZX910 tracker starting ===")
     battery.check(_shutdown, True)
     _init_watchdog()
@@ -1011,6 +1031,13 @@ def main():
     _stationary = False
     if getattr(config, 'HEARTBEAT_URL', ''):
         _arm_heartbeat(utime.ticks_ms())
+    _motion = None
+    if getattr(config, 'MOTION_ENABLED', True):
+        try:
+            import motion as motion_module
+            _motion = motion_module.Motion(getattr(config, 'MOTION_THRESHOLD', 2000))
+        except Exception as exc:
+            print('[motion] unavailable:', exc)
 
     # --- send restart event once per boot (or buffer if offline) ---
     rp = build_restart_payload(dev_id)
@@ -1118,6 +1145,11 @@ def main():
                 # Include normal acquisition time without immediately retrying a long search.
                 if not idle:
                     pause_start = cycle_start
+                elif (_motion is not None and _sleep_on_battery
+                        and _motion.quiet >= getattr(config, 'MOTION_STILL_READINGS', 3)):
+                    # The accelerometer confirms the device is parked: skip the
+                    # frequent idle GPS checks and poll the sensor instead.
+                    interval = getattr(config, 'MOTION_IDLE_INTERVAL_S', 300)
             elapsed = utime.ticks_diff(utime.ticks_ms(), pause_start)
             remaining = max(0, interval * 1000 - elapsed)
             if pos and remaining == 0:

@@ -17,10 +17,13 @@ the driver never invents register values.
 |---|---|---|
 | Bus power | **40** | Drive high and **keep high** while USB is present. Dropping it drops USB on 0635. |
 | Charger enable | **30** | High = disabled, low = enabled. |
+| RGB LED enable | **37** | Drive high to power the AW2023 RGB LED (address `0x45`). |
 | Charger I²C | `I2C0` group 1 | Address `0x6A` (read *and* write). |
 | Shared bus | — | `0x26` motion sensor, `0x45` AW2023 LED ride the same bus/GPIO40. |
 
-Production code does not otherwise use GPIO40, GPIO30, or I²C.
+The driver also uses GPIO37 and the same bus/GPIO40 for the AW2023 RGB status
+LED (`aw2023.py`): **red while charging, green when full, off on USB removal**.
+The LED is best-effort — a failure never faults the charger.
 
 ## I²C write signature (gotcha)
 

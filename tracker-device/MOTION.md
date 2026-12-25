@@ -1,5 +1,26 @@
 # ZX910 accelerometer investigation
 
+## Resolved (2026-12-25)
+
+The sensor is a **MiraMEMS DA215S** (Mir3da family) at **I²C address `0x26`** on
+I2C0 group 1, gated by **GPIO40 (bus power)** and **GPIO23 (sensor power)**.
+
+- **Wake**: write `0x1E` to register `0x11` (clears the suspend bit of the
+  power-on default `0x9E`). The X/Y/Z data registers stay `0` until this write.
+- **Data**: X/Y/Z at `0x02..0x07`, 16-bit signed little-endian.
+  ~16,000–17,500 counts = 1g; the Z axis is gravity. Still → axes stable within
+  <1,000 counts; shaking → axes swing to ±32,766.
+- **Driver**: `tracker-device/motion.py` (`Motion`), deployed via `MODULES`.
+  Each read opens the bus, wakes the sensor, samples, and releases the bus so it
+  shares I2C0 with the charger (which owns the bus while on USB).
+- **Integration (Option A, poll-based)**: `main.py` polls the sensor while on
+  battery; once `quiet >= MOTION_STILL_READINGS` it extends the idle interval to
+  `MOTION_IDLE_INTERVAL_S` and skips the frequent idle GPS checks, waking on
+  motion (`MOTION_THRESHOLD` raw delta). GPS remains the authority for "moving".
+
+The interrupt/wake-pin path (factory `WAKEUP5`) is not yet wired; that is the
+deeper-sleep "Option B" follow-up.
+
 The original ZX910.EU.28.20260610 AP binary supports two possible sensors.
 The addresses below are execution addresses in the disassembly.
 

@@ -366,6 +366,37 @@ class TrackerTests(unittest.TestCase):
             main._apply_sleep_policy()   # on battery -> auto-sleep
         self.assertEqual(calls, [1])
 
+    def test_sleep_between_cycles_wakes_on_usb_plug(self):
+        slept = []
+        with patch.object(main.config, 'LEDS_ENABLED', False), \
+             patch.object(main.utime, 'sleep_ms', lambda ms: slept.append(ms), create=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main.battery, 'charge_status', return_value=1):
+            main._sleep_on_battery = True
+            main.sleep_between_cycles(600000)
+        self.assertEqual(slept, [60000])   # one 60s chunk, then break on USB
+
+    def test_sleep_between_cycles_sleeps_through_on_battery(self):
+        slept = []
+        with patch.object(main.config, 'LEDS_ENABLED', False), \
+             patch.object(main.utime, 'sleep_ms', lambda ms: slept.append(ms), create=True), \
+             patch.object(main, '_feed_wdt', lambda: None), \
+             patch.object(main.battery, 'charge_status', return_value=0):
+            main._sleep_on_battery = True
+            main.sleep_between_cycles(120000)
+        self.assertEqual(slept, [60000, 60000])   # both chunks, no break on battery
+
+    def test_arm_heartbeat_extends_when_stationary(self):
+        with patch.object(main.config, 'HEARTBEAT_INTERVAL_S', 300, create=True), \
+             patch.object(main.config, 'HEARTBEAT_PARKED_INTERVAL_S', 900, create=True), \
+             patch.object(main.utime, 'ticks_add', lambda now, ms: now + ms, create=True):
+            main._stationary = False
+            main._arm_heartbeat(1000)
+            self.assertEqual(main._heartbeat_at, 301000)   # moving -> 5 min
+            main._stationary = True
+            main._arm_heartbeat(2000)
+            self.assertEqual(main._heartbeat_at, 902000)   # parked -> 15 min
+
     def test_leds_show_charging_and_full(self):
         # charging and full: the discrete red LED stays off (charge state is on the
         # big RGB LED, driven by charging.py). Only the network LED is visible.
@@ -612,11 +643,11 @@ class TrackerTests(unittest.TestCase):
             main._scan_wifi()
         self.assertEqual(calls, [1,(12,3,30,1),(6,1,10,0),0])
 
-    def test_five_minute_wifi_heartbeat_regardless_of_motion(self):
+    def test_five_minute_wifi_heartbeat_while_moving(self):
         clock = [299999]
         with patch.object(main.config, 'HEARTBEAT_URL', main.config.SERVER_URL, create=True), \
              patch.object(main.config, 'HEARTBEAT_WIFI_ENABLED', True, create=True), \
-             patch.object(main, '_heartbeat_at', None), patch.object(main, '_stationary', True), \
+             patch.object(main, '_heartbeat_at', None), patch.object(main, '_stationary', False), \
              patch.object(main, 'network_ok', return_value=True), patch.object(main, 'report') as send, \
              patch.object(main.seq, 'current_boot', return_value=42), \
              patch.object(main.battery, 'charge_status', side_effect=[1, 0, -1]), \

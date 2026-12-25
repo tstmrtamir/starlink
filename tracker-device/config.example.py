@@ -25,11 +25,17 @@ STATIONARY_INTERVAL_S = 600 # minimum between fresh, near-anchor idle reports
 MOVE_THRESHOLD_M = 30       # displacement from the last trusted position
 MOTION_CONFIRM_S = 10       # quick follow-up before accepting a departure
 HANDHELD_IDLE_CAP_S = 120   # maximum delay between idle GPS checks
+# --- Accelerometer-assisted stillness (DA215S at I2C 0x26) ---
+MOTION_ENABLED = True        # use the accelerometer to confirm the device is still
+MOTION_THRESHOLD = 2000      # raw delta counts that count as "moving"
+MOTION_STILL_READINGS = 3    # consecutive still samples before trusting the sensor
+MOTION_IDLE_INTERVAL_S = 300 # GPS check cadence while the sensor confirms still
 GNSS_AID_ENABLED = True  # use synchronized UTC and a recent local fix
 GPS_ORBITS_ENABLED = True
 GPS_ORBITS_URL = 'NOAA'  # direct, HTTPS mirror URL, or '' for USB snapshots
 HEARTBEAT_URL = SERVER_URL  # route hb=1 separately on the server; '' disables
 HEARTBEAT_INTERVAL_S = 300
+HEARTBEAT_PARKED_INTERVAL_S = 900  # heartbeat while stationary (saves battery)
 HEARTBEAT_WIFI_ENABLED = False  # True to scan Wi-Fi with each HTTPS heartbeat
 GNSS_FIRST_FIX_MS = 180000
 GNSS_REACQUIRE_MS = 120000
