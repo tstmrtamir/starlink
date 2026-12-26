@@ -172,11 +172,18 @@ class UpdateTests(unittest.TestCase):
         self.assertFalse(self.backup.exists())
 
     def test_compact_when_storage_limited(self):
-        self.free = 3
+        self.free = 2
         self.files['led.py'] = self.original['led.py']
         self.files['main.py'] += b'#' + b'x' * 5000 + b'\ny=4\n'
         updater.update(None, self.files)
         self.assertEqual(self.current()['main.py'], self.original['main.py'] + b'y=3\ny=4\n')
+
+    def test_config_only_update_fits_in_two_blocks(self):
+        self.free = 2
+        self.files = {'config.py': b'DEVICE_ID=""\n', 'main.py': self.original['main.py']}
+        updater.update(None, self.files)
+        self.assertEqual(self.current()['config.py'], b'DEVICE_ID=""\n')
+        self.assertEqual(self.current()['main.py'], self.original['main.py'])
 
     def test_active_watchdog_prevents_file_changes(self):
         device = types.SimpleNamespace(vid=0x2c7c, pid=0x0903, location='1-1:x.5', device='COM10')
@@ -196,6 +203,28 @@ class UpdateTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, 'transfer failed'):
             updater.run('')
         serial.return_value.__enter__.return_value.write.assert_called_with(b'\x04')
+
+    def test_cleanup_candidates(self):
+        from free_space import is_junk
+        keep = ['main.py', 'gnss.py', 'gpsnav.py', 'orbits.py', 'aw2023.py',
+                'store.py', 'seq.py', 'config.py', 'led.py', 'buffer.txt',
+                'battery.py', 'charging.py', 'motion.py', 'httpka.py']
+        junk = ['main.py.sleepold', 'main.py.ledold', 'main.py.rebootold',
+                'main.py.powerold', 'main.py.smsold', 'main.py.old',
+                'gnss.py.powerold', 'gnss.py.old', 'store.py.old',
+                'led.py.ledold', 'config.py.ledold', 'config.py.smsold',
+                'config.py.powerold', 'config.py.rebootold', 'roam_probe.py',
+                'gps.rtcm', 'main.py.zxnew', 'main.py.zxold', 'led.py.install',
+                '.zxpending', '.zxadded']
+        self.assertFalse([n for n in keep if is_junk(n)])
+        self.assertEqual([n for n in junk if not is_junk(n)], [])
+
+    def test_diagnose_missing_modules(self):
+        from diagnose import missing_modules
+        all_names = [m + '.py' for m in install_new.MODULES]
+        self.assertEqual(missing_modules(all_names), [])
+        self.assertEqual(missing_modules(['main.py', 'led.py']),
+                         [m for m in all_names if m not in ('main.py', 'led.py')])
 
     def test_compact_source_and_package(self):
         files = updater.package()

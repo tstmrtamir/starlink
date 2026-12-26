@@ -181,8 +181,13 @@ def update(port, files, suffix='', wifi=None):
         print('Already up to date. No files written.', flush=True)
         return no_sim
     block, free = map(int, query(port, "'%d %d' % (uos.statvfs('/usr')[0],uos.statvfs('/usr')[3])").split())
+    new = added & set(changes)
+
     def required():
-        return sum((len(d) + block - 1) // block for d in changes.values()) + 2
+        # Staged copies plus markers: .zxpending (1 block) and .zxadded
+        # (1 block, only when new modules are installed).
+        return (sum((len(d) + block - 1) // block for d in changes.values())
+                + 1 + (1 if new else 0))
     if required() > free and wifi is None:
         changes = {n: compact(d) for n, d in changes.items()}
     if required() > free:
@@ -199,7 +204,6 @@ def update(port, files, suffix='', wifi=None):
             stage(port, name, data)
         if query(port, 'modem.getDevImei()') != imei:
             raise RuntimeError('Device changed during update')
-        new = added & set(changes)
         if new:
             command(port, "f=open('/usr/%s','wb');f.write(%r);f.close()" % (ADDED, '|'.join(sorted(new)).encode()))
         command(port, "f=open('/usr/%s','wb');f.write(b'1');f.close()" % PENDING)
